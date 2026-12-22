@@ -1,0 +1,29 @@
+{
+  "schema_version": "intake_project.v1",
+  "project_id": "example-app",
+  "gateforge_project": "example-app",
+  "gateforge_repo": "main",
+  "bot_login": "gateforge-intake-bot",
+  "trusted_maintainers": ["your-github-handle"],
+  "approval_label": "gateforge:approved",
+  "poll_interval_minutes": 30,
+  "max_issues_per_poll": 3,
+  "min_body_chars": 15,
+  "scout_timeout_seconds": 120,
+  "sources": {
+    "github_issues": {
+      "enabled": true,
+      "owner": "your-org",
+      "repo": "example-app"
+    },
+    "slack_feedback": {
+      "enabled": false,
+      "channel_id": ""
+    }
+  },
+  "notifications": {
+    "slack_notify_channel": "",
+    "notify_on_security_issue": true,
+    "notify_on_delivery_ready": true
+  }
+}

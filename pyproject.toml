@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "gateforge-intake"
+version = "0.1.0"
+description = "External intake trigger bot for GateForge: automated read-only issue triage + maintainer-approved delivery trigger."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+dependencies = []
+
+[project.scripts]
+gateforge-intake = "gateforge_intake.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

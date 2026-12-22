@@ -125,3 +125,68 @@ def verify_label_approver(
         if normalized in trusted:
             return login.strip()
     return None
+
+
+def is_issue_assigned(issue: dict) -> bool:
+    """Return True when a GitHub issue is assigned to someone."""
+    if not isinstance(issue, dict):
+        return False
+    assignee = issue.get("assignee")
+    if isinstance(assignee, str):
+        if assignee.strip():
+            return True
+    elif isinstance(assignee, dict):
+        if assignee:
+            return True
+    elif assignee:
+        return True
+    assignees = issue.get("assignees")
+    if isinstance(assignees, list) and len(assignees) > 0:
+        return True
+    return False
+
+
+def has_in_progress_label(issue: dict, in_progress_labels: list[str]) -> bool:
+    """Return True when the issue has any in-progress label (case-insensitive)."""
+    if not isinstance(issue, dict):
+        return False
+    wanted = {
+        str(label).strip().lower()
+        for label in (in_progress_labels or [])
+        if isinstance(label, str) and label.strip()
+    }
+    if not wanted:
+        return False
+    labels = issue.get("labels") or []
+    if not isinstance(labels, list):
+        return False
+    for label in labels:
+        if isinstance(label, dict):
+            name = label.get("name")
+        else:
+            name = label
+        if isinstance(name, str) and name.strip().lower() in wanted:
+            return True
+    return False
+
+
+def has_open_linked_pr(events: list[dict]) -> bool:
+    """Return True if a cross-referenced event points at an open pull request."""
+    if not isinstance(events, list):
+        return False
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        if str(event.get("event") or "").lower() != "cross-referenced":
+            continue
+        source = event.get("source")
+        if not isinstance(source, dict):
+            continue
+        source_issue = source.get("issue")
+        if not isinstance(source_issue, dict):
+            continue
+        if source_issue.get("pull_request") is None:
+            continue
+        if str(source_issue.get("state") or "").lower() == "open":
+            return True
+    return False

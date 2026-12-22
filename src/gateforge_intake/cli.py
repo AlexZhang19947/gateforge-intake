@@ -31,6 +31,23 @@ def default_state_root() -> Path:
     return Path.home() / ".local" / "state" / "gateforge-intake"
 
 
+def _gh_auth_token() -> str:
+    """Best-effort fallback to ``gh auth token`` when no env token is set."""
+    try:
+        completed = subprocess.run(
+            ["gh", "auth", "token"],
+            text=True,
+            capture_output=True,
+            check=False,
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    if completed.returncode != 0:
+        return ""
+    return completed.stdout.strip()
+
+
 class GitHubRESTClient:
     """Minimal stdlib GitHub REST client used by the default poll command."""
 
@@ -42,6 +59,8 @@ class GitHubRESTClient:
         timeout: float = 30.0,
     ) -> None:
         self.token = token or os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or ""
+        if not self.token:
+            self.token = _gh_auth_token()
         self.api_base = (
             api_base or os.environ.get("GITHUB_API_URL") or "https://api.github.com"
         ).rstrip("/")
@@ -91,6 +110,15 @@ class GitHubRESTClient:
         result = self._request(
             "GET",
             f"/repos/{owner}/{repo}/issues/{int(issue_number)}/events?per_page=100",
+        )
+        return list(result or [])
+
+    def list_issue_timeline(
+        self, *, owner: str, repo: str, issue_number: int
+    ) -> list[dict[str, Any]]:
+        result = self._request(
+            "GET",
+            f"/repos/{owner}/{repo}/issues/{int(issue_number)}/timeline?per_page=100",
         )
         return list(result or [])
 
@@ -169,13 +197,8 @@ def _default_trigger_fn(
         repo,
         "--goal",
         goal,
-        "--issue-number",
-        str(issue_number),
-        "--approved-by",
-        approved_by,
+        "--dry-run" if dry_run else "--execute",
     ]
-    if dry_run:
-        command.append("--dry-run")
     completed = subprocess.run(
         command, text=True, capture_output=True, check=False
     )

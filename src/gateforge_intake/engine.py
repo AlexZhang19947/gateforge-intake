@@ -8,7 +8,15 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable
 
-from .security import is_noise_issue, verify_label_approver, wrap_untrusted_issue
+from .config import DEFAULT_EXTERNAL_CLAIM_MARKERS, DEFAULT_IN_PROGRESS_LABELS
+from .security import (
+    has_in_progress_label,
+    has_open_linked_pr,
+    is_issue_assigned,
+    is_noise_issue,
+    verify_label_approver,
+    wrap_untrusted_issue,
+)
 from .store import IntakeStore, utc_now_iso
 
 logger = logging.getLogger(__name__)
@@ -164,15 +172,47 @@ def _list_issue_events(
     return list(result)
 
 
-def _has_intake_comment(
+def _get_issue_events_or_none(
+    github_client: Any, *, owner: str, repo: str, issue_number: int
+) -> list[dict[str, Any]] | None:
+    """Best-effort timeline/event fetch; returns None when no method exists."""
+    method = _find_client_method(
+        github_client,
+        (
+            "list_issue_timeline",
+            "list_issue_events",
+            "get_issue_events",
+            "list_events",
+        ),
+    )
+    if method is None:
+        return None
+    try:
+        result = _invoke_with_signature(
+            method,
+            {
+                "owner": owner,
+                "repo": repo,
+                "issue_number": issue_number,
+                "number": issue_number,
+            },
+            positional_variants=((owner, repo, issue_number),),
+        )
+    except Exception:
+        return []
+    if result is None:
+        return []
+    return list(result)
+
+
+def _list_issue_comments_best_effort(
     github_client: Any,
     *,
     owner: str,
     repo: str,
     issue: dict[str, Any],
     issue_number: int,
-) -> bool:
-    """Best-effort check for an existing bot comment carrying INTAKE_MARKER."""
+) -> list[Any]:
     method = _find_client_method(
         github_client,
         ("list_issue_comments", "list_comments", "get_issue_comments"),
@@ -195,7 +235,56 @@ def _has_intake_comment(
     if comments is None and isinstance(issue.get("comments"), list):
         comments = issue["comments"]
     if not isinstance(comments, list):
+        return []
+    return comments
+
+
+def _has_claim_marker(
+    github_client: Any,
+    *,
+    owner: str,
+    repo: str,
+    issue: dict[str, Any],
+    issue_number: int,
+    markers: list[str],
+) -> bool:
+    active = [str(marker) for marker in (markers or []) if marker]
+    if not active:
         return False
+    comments = _list_issue_comments_best_effort(
+        github_client,
+        owner=owner,
+        repo=repo,
+        issue=issue,
+        issue_number=issue_number,
+    )
+    for comment in comments:
+        if isinstance(comment, dict):
+            body = comment.get("body") or ""
+        else:
+            body = str(comment)
+        text = str(body)
+        if any(marker in text for marker in active):
+            return True
+    return False
+
+
+def _has_intake_comment(
+    github_client: Any,
+    *,
+    owner: str,
+    repo: str,
+    issue: dict[str, Any],
+    issue_number: int,
+) -> bool:
+    """Best-effort check for an existing bot comment carrying INTAKE_MARKER."""
+    comments = _list_issue_comments_best_effort(
+        github_client,
+        owner=owner,
+        repo=repo,
+        issue=issue,
+        issue_number=issue_number,
+    )
     for comment in comments:
         if isinstance(comment, dict):
             body = comment.get("body") or ""
@@ -399,6 +488,13 @@ def poll_project(
     sources = config.get("sources") or {}
     github_source = sources.get("github_issues") or {}
     notifications = config.get("notifications") or {}
+    skip_assigned_issues = bool(config.get("skip_assigned_issues", True))
+    in_progress_labels = list(
+        config.get("in_progress_labels", DEFAULT_IN_PROGRESS_LABELS)
+    )
+    external_claim_markers = list(
+        config.get("external_claim_markers", DEFAULT_EXTERNAL_CLAIM_MARKERS)
+    )
 
     owner = str(github_source.get("owner") or "")
     repo = str(github_source.get("repo") or "")
@@ -428,6 +524,11 @@ def poll_project(
             "comments_posted": 0,
             "notifications": 0,
             "errors": [],
+            "skipped_assigned": [],
+            "skipped_in_progress": [],
+            "would_triage": [],
+            "would_request_info": [],
+            "would_trigger": [],
         }
         try:
             raw_issues = _list_open_issues(
@@ -454,31 +555,62 @@ def poll_project(
                 title = str(issue.get("title") or "")
                 body = str(issue.get("body") or "")
                 labels = _issue_labels(issue)
+
+                claim_events = _get_issue_events_or_none(
+                    github_client,
+                    owner=owner,
+                    repo=repo,
+                    issue_number=number,
+                )
+                if skip_assigned_issues and is_issue_assigned(issue):
+                    result["skipped_assigned"].append(number)
+                    continue
+                if (
+                    has_in_progress_label(issue, in_progress_labels)
+                    or _has_claim_marker(
+                        github_client,
+                        owner=owner,
+                        repo=repo,
+                        issue=issue,
+                        issue_number=number,
+                        markers=external_claim_markers,
+                    )
+                    or (
+                        claim_events is not None
+                        and has_open_linked_pr(claim_events)
+                    )
+                ):
+                    result["skipped_in_progress"].append(number)
+                    continue
+
                 record = store.get_processed_issue(repo_key, number)
                 result["processed"] += 1
 
                 # ---- Stage 1: read-only triage for new issues ----------
                 if record is None:
                     if is_noise_issue(title, body, min_body_chars=min_body_chars):
-                        posted = _post_comment_once(
-                            github_client,
-                            owner=owner,
-                            repo=repo,
-                            issue=issue,
-                            issue_number=number,
-                            body=NOISE_COMMENT,
-                        )
-                        if posted:
-                            result["comments_posted"] += 1
-                        store.upsert_processed_issue(
-                            repo_key,
-                            number,
-                            "needs_info",
-                            approved_by=None,
-                            gateforge_run_id=None,
-                        )
-                        result["needs_info"].append(number)
-                        record = store.get_processed_issue(repo_key, number)
+                        if dry_run:
+                            result["would_request_info"].append(number)
+                        else:
+                            posted = _post_comment_once(
+                                github_client,
+                                owner=owner,
+                                repo=repo,
+                                issue=issue,
+                                issue_number=number,
+                                body=NOISE_COMMENT,
+                            )
+                            if posted:
+                                result["comments_posted"] += 1
+                            store.upsert_processed_issue(
+                                repo_key,
+                                number,
+                                "needs_info",
+                                approved_by=None,
+                                gateforge_run_id=None,
+                            )
+                            result["needs_info"].append(number)
+                            record = store.get_processed_issue(repo_key, number)
                     else:
                         wrapped_prompt = wrap_untrusted_issue(issue)
                         try:
@@ -498,59 +630,68 @@ def poll_project(
                             scout_result = None
                         if scout_result is not None:
                             summary, security_issue = _parse_scout_result(scout_result)
-                            comment_body = _build_triage_comment(summary, security_issue)
-                            posted = _post_comment_once(
-                                github_client,
-                                owner=owner,
-                                repo=repo,
-                                issue=issue,
-                                issue_number=number,
-                                body=comment_body,
-                            )
-                            if posted:
-                                result["comments_posted"] += 1
-                            store.upsert_processed_issue(
-                                repo_key,
-                                number,
-                                "triaged",
-                                approved_by=None,
-                                gateforge_run_id=None,
-                            )
-                            result["triaged"].append(number)
-                            record = store.get_processed_issue(repo_key, number)
+                            if dry_run:
+                                result["would_triage"].append(number)
+                            else:
+                                comment_body = _build_triage_comment(
+                                    summary, security_issue
+                                )
+                                posted = _post_comment_once(
+                                    github_client,
+                                    owner=owner,
+                                    repo=repo,
+                                    issue=issue,
+                                    issue_number=number,
+                                    body=comment_body,
+                                )
+                                if posted:
+                                    result["comments_posted"] += 1
+                                store.upsert_processed_issue(
+                                    repo_key,
+                                    number,
+                                    "triaged",
+                                    approved_by=None,
+                                    gateforge_run_id=None,
+                                )
+                                result["triaged"].append(number)
+                                record = store.get_processed_issue(repo_key, number)
 
-                            if security_issue and notifications.get(
-                                "notify_on_security_issue", True
-                            ):
-                                payload = {
-                                    "event": "security_issue",
-                                    "kind": "security_issue",
-                                    "project": gateforge_project,
-                                    "project_id": project_id,
-                                    "repo": repo_key,
-                                    "owner": owner,
-                                    "repository": repo,
-                                    "issue_number": number,
-                                    "title": title,
-                                    "message": (
-                                        f"Security issue flagged in {repo_key}#{number}: {title}"
-                                    ),
-                                    "security_issue": True,
-                                    "summary": summary,
-                                }
-                                if _notify(notify_fn, payload):
-                                    result["notifications"] += 1
+                                if security_issue and notifications.get(
+                                    "notify_on_security_issue", True
+                                ):
+                                    payload = {
+                                        "event": "security_issue",
+                                        "kind": "security_issue",
+                                        "project": gateforge_project,
+                                        "project_id": project_id,
+                                        "repo": repo_key,
+                                        "owner": owner,
+                                        "repository": repo,
+                                        "issue_number": number,
+                                        "title": title,
+                                        "message": (
+                                            f"Security issue flagged in {repo_key}#{number}: {title}"
+                                        ),
+                                        "security_issue": True,
+                                        "summary": summary,
+                                    }
+                                    if _notify(notify_fn, payload):
+                                        result["notifications"] += 1
 
                 # ---- Stage 2: maintainer-authorized delivery trigger ----
                 if (
                     approval_label in labels
                     and (record is None or record.get("phase") != "approved_triggered")
                 ):
-                    events = _list_issue_events(
-                        github_client,
-                        owner=owner,
-                        repo=repo,
-                        issue_number=number,
+                    events = (
+                        claim_events
+                        if claim_events is not None
+                        else _list_issue_events(
+                            github_client,
+                            owner=owner,
+                            repo=repo,
+                            issue_number=number,
+                        )
                     )
                     approver = verify_label_approver(
                         events=events,
@@ -566,7 +707,7 @@ def poll_project(
                             approval_label,
                         )
                         result["untrusted_labeler_rejected"].append(number)
-                        if record is None:
+                        if record is None and not dry_run:
                             store.upsert_processed_issue(
                                 repo_key,
                                 number,
@@ -582,46 +723,50 @@ def poll_project(
                             issue_number=number,
                             approved_by=approver,
                         )
-                        trigger_result = trigger_fn(
-                            project=gateforge_project,
-                            repo=gateforge_repo,
-                            goal=goal,
-                            issue_number=number,
-                            approved_by=approver,
-                            dry_run=dry_run,
-                        )
-                        run_id = _run_id_from_trigger_result(trigger_result)
-                        store.upsert_processed_issue(
-                            repo_key,
-                            number,
-                            "approved_triggered",
-                            approved_by=approver,
-                            gateforge_run_id=run_id,
-                        )
-                        result["approved_triggered"].append(number)
-                        if notifications.get("notify_on_delivery_ready", True):
-                            payload = {
-                                "event": "delivery_ready",
-                                "kind": "delivery_ready",
-                                "project": gateforge_project,
-                                "project_id": project_id,
-                                "repo": repo_key,
-                                "owner": owner,
-                                "repository": repo,
-                                "issue_number": number,
-                                "title": title,
-                                "approved_by": approver,
-                                "gateforge_run_id": run_id,
-                                "dry_run": bool(dry_run),
-                                "message": (
-                                    f"Delivery trigger ready for {repo_key}#{number} "
-                                    f"(approved by {approver})."
-                                ),
-                            }
-                            if _notify(notify_fn, payload):
-                                result["notifications"] += 1
+                        if dry_run:
+                            result["would_trigger"].append(number)
+                        else:
+                            trigger_result = trigger_fn(
+                                project=gateforge_project,
+                                repo=gateforge_repo,
+                                goal=goal,
+                                issue_number=number,
+                                approved_by=approver,
+                                dry_run=False,
+                            )
+                            run_id = _run_id_from_trigger_result(trigger_result)
+                            store.upsert_processed_issue(
+                                repo_key,
+                                number,
+                                "approved_triggered",
+                                approved_by=approver,
+                                gateforge_run_id=run_id,
+                            )
+                            result["approved_triggered"].append(number)
+                            if notifications.get("notify_on_delivery_ready", True):
+                                payload = {
+                                    "event": "delivery_ready",
+                                    "kind": "delivery_ready",
+                                    "project": gateforge_project,
+                                    "project_id": project_id,
+                                    "repo": repo_key,
+                                    "owner": owner,
+                                    "repository": repo,
+                                    "issue_number": number,
+                                    "title": title,
+                                    "approved_by": approver,
+                                    "gateforge_run_id": run_id,
+                                    "dry_run": False,
+                                    "message": (
+                                        f"Delivery trigger ready for {repo_key}#{number} "
+                                        f"(approved by {approver})."
+                                    ),
+                                }
+                                if _notify(notify_fn, payload):
+                                    result["notifications"] += 1
 
-            store.set_watermark(repo_key, utc_now_iso())
+            if not dry_run:
+                store.set_watermark(repo_key, utc_now_iso())
             return result
         finally:
             store.release_poll_lock(lock_key)

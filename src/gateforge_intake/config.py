@@ -15,6 +15,9 @@ DEFAULT_MAX_ISSUES_PER_POLL = 3
 DEFAULT_MIN_BODY_CHARS = 15
 DEFAULT_SCOUT_TIMEOUT_SECONDS = 120
 DEFAULT_BOT_LOGIN = "gateforge-intake-bot"
+DEFAULT_SKIP_ASSIGNED_ISSUES = True
+DEFAULT_IN_PROGRESS_LABELS = ["in-progress", "wip", "claimed", "pipe:修中"]
+DEFAULT_EXTERNAL_CLAIM_MARKERS = ["<!-- issue-sync-linkback -->"]
 
 
 class ConfigError(ValueError):
@@ -47,6 +50,17 @@ def _bool(value: Any, field: str) -> bool:
     if not isinstance(value, bool):
         raise ConfigError(f"{field} must be a boolean")
     return value
+
+
+def _string_list(value: Any, field: str) -> list[str]:
+    if not isinstance(value, list):
+        raise ConfigError(f"{field} must be a list of strings")
+    items: list[str] = []
+    for index, item in enumerate(value):
+        if not isinstance(item, str):
+            raise ConfigError(f"{field}[{index}] must be a string")
+        items.append(item)
+    return items
 
 
 def _normalize_sources(raw: Any) -> dict[str, Any]:
@@ -175,6 +189,19 @@ def validate_config(raw: Any, *, project: str | None = None) -> dict[str, Any]:
         raw.get("bot_login", DEFAULT_BOT_LOGIN), "bot_login"
     )
 
+    skip_assigned_issues = _bool(
+        raw.get("skip_assigned_issues", DEFAULT_SKIP_ASSIGNED_ISSUES),
+        "skip_assigned_issues",
+    )
+    in_progress_labels = _string_list(
+        raw.get("in_progress_labels", DEFAULT_IN_PROGRESS_LABELS),
+        "in_progress_labels",
+    )
+    external_claim_markers = _string_list(
+        raw.get("external_claim_markers", DEFAULT_EXTERNAL_CLAIM_MARKERS),
+        "external_claim_markers",
+    )
+
     normalized: dict[str, Any] = copy.deepcopy(raw)
     normalized.update(
         {
@@ -189,6 +216,9 @@ def validate_config(raw: Any, *, project: str | None = None) -> dict[str, Any]:
             "max_issues_per_poll": max_issues,
             "min_body_chars": min_body_chars,
             "scout_timeout_seconds": scout_timeout,
+            "skip_assigned_issues": skip_assigned_issues,
+            "in_progress_labels": in_progress_labels,
+            "external_claim_markers": external_claim_markers,
             "sources": _normalize_sources(raw.get("sources")),
             "notifications": _normalize_notifications(raw.get("notifications")),
         }

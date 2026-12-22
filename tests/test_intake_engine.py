@@ -10,10 +10,13 @@ from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from gateforge_intake.cli import main as cli_main
+from gateforge_intake.cli import _default_trigger_fn, main as cli_main
 from gateforge_intake.config import ConfigError, load_project_config, validate_config
 from gateforge_intake.engine import INTAKE_MARKER, poll_project
 from gateforge_intake.security import (
+    has_in_progress_label,
+    has_open_linked_pr,
+    is_issue_assigned,
     is_noise_issue,
     verify_label_approver,
     wrap_untrusted_issue,
@@ -60,6 +63,8 @@ def make_issue(
     author="reporter",
     labels=None,
     comments=None,
+    assignee=None,
+    assignees=None,
 ):
     issue = {
         "number": number,
@@ -69,6 +74,10 @@ def make_issue(
         "labels": [{"name": name} for name in (labels or [])],
         "comments": list(comments or []),
     }
+    if assignee is not None:
+        issue["assignee"] = assignee
+    if assignees is not None:
+        issue["assignees"] = assignees
     return issue
 
 
@@ -240,6 +249,14 @@ class TestConfig(unittest.TestCase):
         self.assertEqual(config["max_issues_per_poll"], 3)
         self.assertEqual(config["min_body_chars"], 15)
         self.assertEqual(config["scout_timeout_seconds"], 120)
+        self.assertTrue(config["skip_assigned_issues"])
+        self.assertEqual(
+            config["in_progress_labels"],
+            ["in-progress", "wip", "claimed", "pipe:修中"],
+        )
+        self.assertEqual(
+            config["external_claim_markers"], ["<!-- issue-sync-linkback -->"]
+        )
         self.assertIn("github_issues", config["sources"])
         self.assertIn("slack_feedback", config["sources"])
         self.assertIn("notify_on_security_issue", config["notifications"])
@@ -530,6 +547,193 @@ class TestIntakeEngine(unittest.TestCase):
             notify_fn=notify,
         )
         self.assertEqual(notifications, [])
+
+    def test_assigned_issue_skipped_even_when_approved(self):
+        issue = make_issue(
+            number=10,
+            labels=["gateforge:approved"],
+            assignees=[{"login": "someone"}],
+        )
+        client = FakeGitHubClient([issue], events={10: [labeled_event("alice")]})
+        scout = FakeScout()
+        trigger = FakeTrigger()
+
+        result = poll_project(
+            config=self.config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=scout,
+            trigger_fn=trigger,
+        )
+
+        self.assertEqual(result["skipped_assigned"], [10])
+        self.assertEqual(scout.calls, [])
+        self.assertEqual(client.posted_comments, [])
+        self.assertEqual(trigger.calls, [])
+        with closing(IntakeStore(self.state_root)) as store:
+            self.assertIsNone(store.get_processed_issue("acme/widgets", 10))
+
+    def test_claimed_issues_skipped(self):
+        label_issue = make_issue(number=11, labels=["In-Progress"])
+        marker_issue = make_issue(
+            number=12,
+            comments=[{"body": "linked elsewhere <!-- issue-sync-linkback -->"}],
+        )
+        pr_issue = make_issue(number=13)
+        open_pr_event = {
+            "event": "cross-referenced",
+            "source": {
+                "issue": {
+                    "state": "open",
+                    "pull_request": {"url": "https://example.invalid/pr/1"},
+                }
+            },
+        }
+        client = FakeGitHubClient(
+            [label_issue, marker_issue, pr_issue],
+            events={13: [open_pr_event]},
+        )
+        scout = FakeScout()
+        trigger = FakeTrigger()
+
+        result = poll_project(
+            config=self.config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=scout,
+            trigger_fn=trigger,
+        )
+
+        self.assertEqual(result["skipped_in_progress"], [11, 12, 13])
+        self.assertEqual(result["skipped_assigned"], [])
+        self.assertEqual(scout.calls, [])
+        self.assertEqual(client.posted_comments, [])
+        self.assertEqual(trigger.calls, [])
+
+    def test_claim_helpers(self):
+        self.assertTrue(is_issue_assigned({"assignee": {"login": "alice"}}))
+        self.assertTrue(is_issue_assigned({"assignees": [{"login": "alice"}]}))
+        self.assertFalse(is_issue_assigned({"assignee": None, "assignees": []}))
+        self.assertTrue(
+            has_in_progress_label({"labels": [{"name": "WIP"}]}, ["wip"])
+        )
+        self.assertFalse(
+            has_in_progress_label({"labels": [{"name": "bug"}]}, ["wip"])
+        )
+        self.assertTrue(
+            has_open_linked_pr(
+                [
+                    {
+                        "event": "cross-referenced",
+                        "source": {
+                            "issue": {
+                                "state": "open",
+                                "pull_request": {"url": "x"},
+                            }
+                        },
+                    }
+                ]
+            )
+        )
+        self.assertFalse(
+            has_open_linked_pr(
+                [
+                    {
+                        "event": "cross-referenced",
+                        "source": {"issue": {"state": "closed", "pull_request": {}}},
+                    },
+                    {
+                        "event": "cross-referenced",
+                        "source": {"issue": {"state": "open"}},
+                    },
+                ]
+            )
+        )
+
+    def test_dry_run_is_zero_write_and_records_planned_actions(self):
+        noise_issue = make_issue(number=20, title="Broken", body="fix")
+        approved_issue = make_issue(number=21, labels=["gateforge:approved"])
+        client = FakeGitHubClient(
+            [noise_issue, approved_issue],
+            events={21: [labeled_event("alice")]},
+        )
+        scout = FakeScout()
+        trigger = FakeTrigger()
+        notifications = []
+
+        result = poll_project(
+            config=self.config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=scout,
+            trigger_fn=trigger,
+            notify_fn=lambda **kwargs: notifications.append(kwargs),
+            dry_run=True,
+        )
+
+        self.assertEqual(client.posted_comments, [])
+        self.assertEqual(trigger.calls, [])
+        self.assertEqual(notifications, [])
+        self.assertEqual(result["comments_posted"], 0)
+        self.assertEqual(result["would_request_info"], [20])
+        self.assertEqual(result["would_triage"], [21])
+        self.assertEqual(result["would_trigger"], [21])
+        self.assertEqual(result["triaged"], [])
+        self.assertEqual(result["approved_triggered"], [])
+        with closing(IntakeStore(self.state_root)) as store:
+            self.assertIsNone(store.get_processed_issue("acme/widgets", 20))
+            self.assertIsNone(store.get_processed_issue("acme/widgets", 21))
+            self.assertIsNone(store.get_watermark("acme/widgets"))
+
+    def test_default_trigger_fn_uses_valid_gateforge_run_flags(self):
+        completed = mock.Mock(returncode=0, stdout='{"run_id": "run-123"}', stderr="")
+        with mock.patch.dict(os.environ, {"GATEFORGE_BIN": "gateforge-test"}):
+            with mock.patch(
+                "gateforge_intake.cli.subprocess.run", return_value=completed
+            ) as run_mock:
+                result = _default_trigger_fn(
+                    project="demo",
+                    repo="main",
+                    goal="goal text",
+                    issue_number=42,
+                    approved_by="alice",
+                    dry_run=False,
+                )
+        command = run_mock.call_args.args[0]
+        self.assertEqual(
+            command,
+            [
+                "gateforge-test",
+                "run",
+                "--project",
+                "demo",
+                "--repo",
+                "main",
+                "--goal",
+                "goal text",
+                "--execute",
+            ],
+        )
+        self.assertNotIn("--issue-number", command)
+        self.assertNotIn("--approved-by", command)
+        self.assertEqual(result["run_id"], "run-123")
+
+        completed_dry = mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.dict(os.environ, {"GATEFORGE_BIN": "gateforge-test"}):
+            with mock.patch(
+                "gateforge_intake.cli.subprocess.run", return_value=completed_dry
+            ) as run_mock_dry:
+                _default_trigger_fn(
+                    project="demo",
+                    repo="main",
+                    goal="goal text",
+                    issue_number=42,
+                    approved_by="alice",
+                    dry_run=True,
+                )
+        dry_command = run_mock_dry.call_args.args[0]
+        self.assertEqual(dry_command[-1], "--dry-run")
+        self.assertNotIn("--execute", dry_command)
 
 
 class TestStoreAndCLI(unittest.TestCase):

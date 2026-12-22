@@ -36,13 +36,14 @@
 
 ---
 
-## 快速上手
+## 快速上手（macOS / Linux / Windows）
 
 ```bash
 git clone https://github.com/AlexZhang19947/gateforge-intake.git
 cd gateforge-intake
 pip install -e .
 
+# macOS / Linux（Windows 下复制到 %USERPROFILE%\.config\gateforge-intake\projects\my-app.json，无需 chmod）
 mkdir -p ~/.config/gateforge-intake/projects
 cp configs.example/project.example.json ~/.config/gateforge-intake/projects/my-app.json
 chmod 600 ~/.config/gateforge-intake/projects/my-app.json

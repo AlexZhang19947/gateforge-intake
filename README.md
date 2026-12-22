@@ -51,12 +51,13 @@ flowchart LR
 Tell your coding agent (**Antigravity, Orca, Codex, OpenCode, Claude Code, DSH, or Pi**):
 > *"Install `https://github.com/AlexZhang19947/gateforge-intake`, create `~/.config/gateforge-intake/projects/my-app.json` from `configs.example/project.example.json`, run `gateforge-intake doctor --project my-app`, and test `gateforge-intake poll --project my-app --dry-run`."*
 
-### Option B: Terminal CLI
+### Option B: Terminal CLI (macOS / Linux / Windows)
 ```bash
 git clone https://github.com/AlexZhang19947/gateforge-intake.git
 cd gateforge-intake
 pip install -e .
 
+# macOS / Linux (on Windows, copy to %USERPROFILE%\.config\gateforge-intake\projects\my-app.json)
 mkdir -p ~/.config/gateforge-intake/projects
 cp configs.example/project.example.json ~/.config/gateforge-intake/projects/my-app.json
 chmod 600 ~/.config/gateforge-intake/projects/my-app.json

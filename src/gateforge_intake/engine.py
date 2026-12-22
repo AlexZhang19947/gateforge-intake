@@ -22,6 +22,7 @@ from .store import IntakeStore, utc_now_iso
 logger = logging.getLogger(__name__)
 
 INTAKE_MARKER = "<!-- gateforge-intake -->"
+TRIGGERED_MARKER = "<!-- gateforge-intake-triggered -->"
 
 NOISE_COMMENT = (
     f"{INTAKE_MARKER}\n"
@@ -269,15 +270,16 @@ def _has_claim_marker(
     return False
 
 
-def _has_intake_comment(
+def _has_comment_marker(
     github_client: Any,
     *,
     owner: str,
     repo: str,
     issue: dict[str, Any],
     issue_number: int,
+    marker: str = INTAKE_MARKER,
 ) -> bool:
-    """Best-effort check for an existing bot comment carrying INTAKE_MARKER."""
+    """Best-effort check for an existing comment carrying ``marker``."""
     comments = _list_issue_comments_best_effort(
         github_client,
         owner=owner,
@@ -290,9 +292,28 @@ def _has_intake_comment(
             body = comment.get("body") or ""
         else:
             body = str(comment)
-        if INTAKE_MARKER in str(body):
+        if marker in str(body):
             return True
     return False
+
+
+def _has_intake_comment(
+    github_client: Any,
+    *,
+    owner: str,
+    repo: str,
+    issue: dict[str, Any],
+    issue_number: int,
+) -> bool:
+    """Best-effort check for an existing bot comment carrying INTAKE_MARKER."""
+    return _has_comment_marker(
+        github_client,
+        owner=owner,
+        repo=repo,
+        issue=issue,
+        issue_number=issue_number,
+        marker=INTAKE_MARKER,
+    )
 
 
 def _post_comment_once(
@@ -303,13 +324,15 @@ def _post_comment_once(
     issue: dict[str, Any],
     issue_number: int,
     body: str,
+    marker: str = INTAKE_MARKER,
 ) -> bool:
-    if _has_intake_comment(
+    if _has_comment_marker(
         github_client,
         owner=owner,
         repo=repo,
         issue=issue,
         issue_number=issue_number,
+        marker=marker,
     ):
         return False
     _post_comment(
@@ -427,6 +450,20 @@ def _build_triage_comment(summary: str, security_issue: bool) -> str:
                 "for maintainer review.",
             ]
         )
+    return "\n".join(lines)
+
+
+def _build_triggered_comment(*, approved_by: str, run_id: str | None) -> str:
+    lines = [
+        TRIGGERED_MARKER,
+        "### GateForge delivery triggered",
+        "",
+        f"- approved_by: {approved_by}",
+    ]
+    if run_id is not None:
+        lines.append(f"- gateforge_run_id: {run_id}")
+    else:
+        lines.append("- gateforge_run_id: pending")
     return "\n".join(lines)
 
 
@@ -743,6 +780,20 @@ def poll_project(
                                 gateforge_run_id=run_id,
                             )
                             result["approved_triggered"].append(number)
+                            triggered_comment = _build_triggered_comment(
+                                approved_by=approver, run_id=run_id
+                            )
+                            posted = _post_comment_once(
+                                github_client,
+                                owner=owner,
+                                repo=repo,
+                                issue=issue,
+                                issue_number=number,
+                                body=triggered_comment,
+                                marker=TRIGGERED_MARKER,
+                            )
+                            if posted:
+                                result["comments_posted"] += 1
                             if notifications.get("notify_on_delivery_ready", True):
                                 payload = {
                                     "event": "delivery_ready",

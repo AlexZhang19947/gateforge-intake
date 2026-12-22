@@ -14,6 +14,8 @@ DEFAULT_POLL_INTERVAL_MINUTES = 30
 DEFAULT_MAX_ISSUES_PER_POLL = 3
 DEFAULT_MIN_BODY_CHARS = 15
 DEFAULT_SCOUT_TIMEOUT_SECONDS = 120
+DEFAULT_SCOUT_CMD = ""
+DEFAULT_SCOUT_CWD = ""
 DEFAULT_BOT_LOGIN = "gateforge-intake-bot"
 DEFAULT_SKIP_ASSIGNED_ISSUES = True
 DEFAULT_IN_PROGRESS_LABELS = ["in-progress", "wip", "claimed", "pipe:修中"]
@@ -61,6 +63,31 @@ def _string_list(value: Any, field: str) -> list[str]:
             raise ConfigError(f"{field}[{index}] must be a string")
         items.append(item)
     return items
+
+
+def _normalize_scout_cmd(raw: Any) -> str | list[str]:
+    if raw is None:
+        return DEFAULT_SCOUT_CMD
+    if isinstance(raw, str):
+        return raw.strip()
+    if isinstance(raw, list):
+        if not raw:
+            raise ConfigError("scout_cmd must be a non-empty string or a non-empty list of strings")
+        command: list[str] = []
+        for index, item in enumerate(raw):
+            if not isinstance(item, str) or not item.strip():
+                raise ConfigError(f"scout_cmd[{index}] must be a non-empty string")
+            command.append(item)
+        return command
+    raise ConfigError("scout_cmd must be a string or a list of strings")
+
+
+def _normalize_scout_cwd(raw: Any) -> str:
+    if raw is None:
+        return DEFAULT_SCOUT_CWD
+    if not isinstance(raw, str):
+        raise ConfigError("scout_cwd must be a string path")
+    return raw.strip()
 
 
 def _normalize_sources(raw: Any) -> dict[str, Any]:
@@ -176,6 +203,8 @@ def validate_config(raw: Any, *, project: str | None = None) -> dict[str, Any]:
         raw.get("scout_timeout_seconds", DEFAULT_SCOUT_TIMEOUT_SECONDS),
         "scout_timeout_seconds",
     )
+    scout_cmd = _normalize_scout_cmd(raw.get("scout_cmd", DEFAULT_SCOUT_CMD))
+    scout_cwd = _normalize_scout_cwd(raw.get("scout_cwd", DEFAULT_SCOUT_CWD))
 
     project_id = raw.get("project_id", project or "")
     project_id = _require_non_empty_string(project_id, "project_id")
@@ -216,6 +245,8 @@ def validate_config(raw: Any, *, project: str | None = None) -> dict[str, Any]:
             "max_issues_per_poll": max_issues,
             "min_body_chars": min_body_chars,
             "scout_timeout_seconds": scout_timeout,
+            "scout_cmd": scout_cmd,
+            "scout_cwd": scout_cwd,
             "skip_assigned_issues": skip_assigned_issues,
             "in_progress_labels": in_progress_labels,
             "external_claim_markers": external_claim_markers,

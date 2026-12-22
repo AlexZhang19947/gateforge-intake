@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gateforge-intake"
-version = "0.1.1"
+version = "0.1.2"
 description = "External intake trigger bot for GateForge: automated read-only issue triage + maintainer-approved delivery trigger."
 readme = "README.md"
 requires-python = ">=3.10"

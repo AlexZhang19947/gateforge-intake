@@ -132,15 +132,24 @@ class GitHubRESTClient:
         return list(result or [])
 
 
-def _default_scout_fn(prompt: str, *, timeout_seconds: Any = 120) -> dict[str, Any]:
+def _default_scout_fn(
+    prompt: str,
+    *,
+    timeout_seconds: Any = 120,
+    command: Any = None,
+    cwd: str | None = None,
+) -> dict[str, Any]:
     """Read-only triage backend.
 
-    If ``GATEFORGE_INTAKE_SCOUT_CMD`` is configured, run it with the wrapped
-    untrusted prompt on stdin and parse a JSON summary from stdout. Otherwise
-    return a conservative no-model summary so triage comments remain safe.
+    If a scout command is configured via the project config (``command``) or
+    ``GATEFORGE_INTAKE_SCOUT_CMD``, run it with the wrapped untrusted prompt on
+    stdin and parse a JSON summary from stdout. Otherwise return a conservative
+    no-model summary so triage comments remain safe.
     """
-    command = os.environ.get("GATEFORGE_INTAKE_SCOUT_CMD", "").strip()
-    if not command:
+    configured: Any = command
+    if not configured:
+        configured = os.environ.get("GATEFORGE_INTAKE_SCOUT_CMD", "").strip()
+    if not configured:
         return {
             "summary": (
                 "Automated read-only triage is not configured for this environment. "
@@ -148,16 +157,26 @@ def _default_scout_fn(prompt: str, *, timeout_seconds: Any = 120) -> dict[str, A
             ),
             "security_issue": False,
         }
+    if isinstance(configured, str):
+        argv = shlex.split(configured)
+    elif isinstance(configured, (list, tuple)):
+        argv = [str(part) for part in configured]
+    else:
+        argv = shlex.split(str(configured))
     try:
         timeout = float(timeout_seconds)
     except (TypeError, ValueError):
         timeout = 120.0
+    run_cwd: str | None = None
+    if cwd:
+        run_cwd = os.path.expanduser(str(cwd))
     completed = subprocess.run(
-        shlex.split(command),
+        argv,
         input=prompt,
         text=True,
         capture_output=True,
         timeout=timeout,
+        cwd=run_cwd,
         check=False,
     )
     if completed.returncode != 0:
@@ -175,6 +194,21 @@ def _default_scout_fn(prompt: str, *, timeout_seconds: Any = 120) -> dict[str, A
     if isinstance(parsed, dict):
         return parsed
     return {"summary": str(parsed), "security_issue": False}
+
+
+def _make_scout_fn(config: dict[str, Any]) -> Callable[..., dict[str, Any]]:
+    configured_cmd = config.get("scout_cmd") or ""
+    configured_cwd = config.get("scout_cwd") or None
+
+    def scout_fn(prompt: str, *, timeout_seconds: Any = 120) -> dict[str, Any]:
+        return _default_scout_fn(
+            prompt,
+            timeout_seconds=timeout_seconds,
+            command=configured_cmd,
+            cwd=configured_cwd,
+        )
+
+    return scout_fn
 
 
 def _default_trigger_fn(
@@ -311,6 +345,12 @@ def _doctor(args: argparse.Namespace) -> int:
         return 2
 
     github_source = config["sources"]["github_issues"]
+    if os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN"):
+        github_auth_source = "env"
+    elif _gh_auth_token().strip():
+        github_auth_source = "gh_cli"
+    else:
+        github_auth_source = "none"
     report = {
         "ok": True,
         "project": args.project,
@@ -321,9 +361,8 @@ def _doctor(args: argparse.Namespace) -> int:
         "approval_label": config["approval_label"],
         "trusted_maintainers": config["trusted_maintainers"],
         "state_db": db_path,
-        "github_token_present": bool(
-            os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN")
-        ),
+        "github_token_present": github_auth_source != "none",
+        "github_auth_source": github_auth_source,
     }
     print(json.dumps(report, indent=2, sort_keys=True))
     return 0
@@ -346,7 +385,7 @@ def _poll(args: argparse.Namespace) -> int:
         config=config,
         state_root=state_root,
         github_client=GitHubRESTClient(),
-        scout_fn=_default_scout_fn,
+        scout_fn=_make_scout_fn(config),
         trigger_fn=_default_trigger_fn,
         notify_fn=_make_notify_fn(config),
         dry_run=bool(args.dry_run),

@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import tempfile
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest import mock
 
-from gateforge_intake.cli import _default_trigger_fn, main as cli_main
+from gateforge_intake.cli import (
+    _default_trigger_fn,
+    _make_scout_fn,
+    main as cli_main,
+)
 from gateforge_intake.config import ConfigError, load_project_config, validate_config
-from gateforge_intake.engine import INTAKE_MARKER, poll_project
+from gateforge_intake.engine import INTAKE_MARKER, TRIGGERED_MARKER, poll_project
 from gateforge_intake.security import (
     has_in_progress_label,
     has_open_linked_pr,
@@ -261,6 +266,94 @@ class TestConfig(unittest.TestCase):
         self.assertIn("slack_feedback", config["sources"])
         self.assertIn("notify_on_security_issue", config["notifications"])
 
+    def test_scout_config_defaults_and_validation(self):
+        config = validate_config(
+            {
+                "schema_version": "intake_project.v1",
+                "project_id": "demo",
+                "trusted_maintainers": ["alice"],
+                "sources": {
+                    "github_issues": {
+                        "enabled": True,
+                        "owner": "acme",
+                        "repo": "widgets",
+                    }
+                },
+            }
+        )
+        self.assertEqual(config["scout_cmd"], "")
+        self.assertEqual(config["scout_cwd"], "")
+
+        string_config = validate_config(
+            {
+                "schema_version": "intake_project.v1",
+                "project_id": "demo",
+                "trusted_maintainers": ["alice"],
+                "scout_cmd": "scout --read-only",
+                "scout_cwd": "/tmp/work",
+                "sources": {
+                    "github_issues": {
+                        "enabled": True,
+                        "owner": "acme",
+                        "repo": "widgets",
+                    }
+                },
+            }
+        )
+        self.assertEqual(string_config["scout_cmd"], "scout --read-only")
+        self.assertEqual(string_config["scout_cwd"], "/tmp/work")
+
+        list_config = validate_config(
+            {
+                "schema_version": "intake_project.v1",
+                "project_id": "demo",
+                "trusted_maintainers": ["alice"],
+                "scout_cmd": ["scout", "--read-only"],
+                "sources": {
+                    "github_issues": {
+                        "enabled": True,
+                        "owner": "acme",
+                        "repo": "widgets",
+                    }
+                },
+            }
+        )
+        self.assertEqual(list_config["scout_cmd"], ["scout", "--read-only"])
+
+        for invalid_cmd in (123, ["scout", ""], []):
+            with self.assertRaises(ConfigError):
+                validate_config(
+                    {
+                        "schema_version": "intake_project.v1",
+                        "project_id": "demo",
+                        "trusted_maintainers": ["alice"],
+                        "scout_cmd": invalid_cmd,
+                        "sources": {
+                            "github_issues": {
+                                "enabled": True,
+                                "owner": "acme",
+                                "repo": "widgets",
+                            }
+                        },
+                    }
+                )
+        with self.assertRaises(ConfigError):
+            validate_config(
+                {
+                    "schema_version": "intake_project.v1",
+                    "project_id": "demo",
+                    "trusted_maintainers": ["alice"],
+                    "scout_cwd": 42,
+                    "sources": {
+                        "github_issues": {
+                            "enabled": True,
+                            "owner": "acme",
+                            "repo": "widgets",
+                        }
+                    },
+                }
+            )
+
     def test_rejects_invalid_schema_and_empty_maintainers(self):
         with self.assertRaises(ConfigError):
             validate_config(
@@ -402,6 +495,66 @@ class TestIntakeEngine(unittest.TestCase):
         with closing(IntakeStore(self.state_root)) as store:
             record = store.get_processed_issue("acme/widgets", 4)
         self.assertNotEqual(record["phase"], "approved_triggered")
+
+    def test_stage2_trigger_posts_idempotent_progress_comment(self):
+        issue = make_issue(number=5, labels=["gateforge:approved"])
+        client = FakeGitHubClient(
+            [issue], events={5: [labeled_event("alice")]}
+        )
+        config = make_config(scout_cmd=["scout-unused"])
+
+        result = poll_project(
+            config=config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=FakeScout(),
+            trigger_fn=FakeTrigger(),
+        )
+
+        triggered = [
+            comment["body"]
+            for comment in client.posted_comments
+            if TRIGGERED_MARKER in comment["body"]
+        ]
+        self.assertEqual(len(triggered), 1)
+        self.assertIn(TRIGGERED_MARKER, triggered[0])
+        self.assertIn("run-5-1", triggered[0])
+        self.assertIn("alice", triggered[0])
+        self.assertEqual(result["approved_triggered"], [5])
+        self.assertEqual(result["comments_posted"], 2)
+
+        second = poll_project(
+            config=config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=FakeScout(),
+            trigger_fn=FakeTrigger(),
+        )
+        triggered_after = [
+            comment["body"]
+            for comment in client.posted_comments
+            if TRIGGERED_MARKER in comment["body"]
+        ]
+        self.assertEqual(len(triggered_after), 1)
+        self.assertEqual(second["approved_triggered"], [])
+        self.assertEqual(second["comments_posted"], 0)
+
+    def test_stage2_dry_run_does_not_post_trigger_comment(self):
+        issue = make_issue(number=16, labels=["gateforge:approved"])
+        client = FakeGitHubClient(
+            [issue], events={16: [labeled_event("alice")]}
+        )
+        result = poll_project(
+            config=self.config,
+            state_root=self.state_root,
+            github_client=client,
+            scout_fn=FakeScout(),
+            trigger_fn=FakeTrigger(),
+            dry_run=True,
+        )
+        self.assertEqual(client.posted_comments, [])
+        self.assertEqual(result["would_trigger"], [16])
+        self.assertEqual(result["comments_posted"], 0)
 
     def test_stage2_trusted_maintainer_triggers_delivery_exactly_once(self):
         issue = make_issue(number=5, labels=["gateforge:approved"])
@@ -685,6 +838,60 @@ class TestIntakeEngine(unittest.TestCase):
             self.assertIsNone(store.get_processed_issue("acme/widgets", 21))
             self.assertIsNone(store.get_watermark("acme/widgets"))
 
+    def test_scout_cmd_from_project_config_runs_and_parses_json(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            workdir = Path(tmp) / "work"
+            workdir.mkdir()
+            script = Path(tmp) / "scout.py"
+            script.write_text(
+                "import json, sys\n"
+                "prompt = sys.stdin.read()\n"
+                "summary = (\n"
+                "    'Read-only scout summary for untrusted_issue_data'\n"
+                "    if 'untrusted_issue_data' in prompt\n"
+                "    else 'missing'\n"
+                ")\n"
+                "print(json.dumps({'summary': summary, 'security_issue': True}))\n",
+                encoding="utf-8",
+            )
+            config = validate_config(
+                make_config(
+                    scout_cmd=[sys.executable, str(script)],
+                    scout_cwd=str(workdir),
+                )
+            )
+            scout_fn = _make_scout_fn(config)
+            with mock.patch.dict(
+                os.environ, {"GATEFORGE_INTAKE_SCOUT_CMD": "should-not-run"}, clear=False
+            ):
+                result = scout_fn(
+                    "<untrusted_issue_data>prompt</untrusted_issue_data>",
+                    timeout_seconds=30,
+                )
+        self.assertEqual(
+            result,
+            {"summary": "Read-only scout summary for untrusted_issue_data", "security_issue": True},
+        )
+
+    def test_scout_cmd_falls_back_to_env_when_config_empty(self):
+        completed = mock.Mock(
+            returncode=0,
+            stdout='{"summary": "env scout summary", "security_issue": false}',
+            stderr="",
+        )
+        config = validate_config(make_config(scout_cmd=""))
+        scout_fn = _make_scout_fn(config)
+        with mock.patch.dict(
+            os.environ, {"GATEFORGE_INTAKE_SCOUT_CMD": "env-scout --flag"}, clear=False
+        ):
+            with mock.patch(
+                "gateforge_intake.cli.subprocess.run", return_value=completed
+            ) as run_mock:
+                result = scout_fn("prompt text", timeout_seconds=15)
+        self.assertEqual(result["summary"], "env scout summary")
+        self.assertEqual(run_mock.call_args.args[0], ["env-scout", "--flag"])
+        self.assertIsNone(run_mock.call_args.kwargs["cwd"])
+
     def test_default_trigger_fn_uses_valid_gateforge_run_flags(self):
         completed = mock.Mock(returncode=0, stdout='{"run_id": "run-123"}', stderr="")
         with mock.patch.dict(os.environ, {"GATEFORGE_BIN": "gateforge-test"}):
@@ -770,6 +977,61 @@ class TestStoreAndCLI(unittest.TestCase):
             report = json.loads(buffer.getvalue())
             self.assertTrue(report["ok"])
             self.assertEqual(report["project_id"], "demo")
+
+    def test_doctor_reports_gh_cli_auth_fallback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            projects = home / ".config" / "gateforge-intake" / "projects"
+            projects.mkdir(parents=True)
+            (projects / "demo.json").write_text(
+                json.dumps(make_config()), encoding="utf-8"
+            )
+            env = {
+                "HOME": str(home),
+                "GATEFORGE_INTAKE_STATE_DIR": str(home / "state"),
+            }
+            import io
+            from contextlib import redirect_stdout
+
+            buffer = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch(
+                    "gateforge_intake.cli._gh_auth_token", return_value="cli-token"
+                ):
+                    with redirect_stdout(buffer):
+                        code = cli_main(["doctor", "--project", "demo"])
+            self.assertEqual(code, 0)
+            report = json.loads(buffer.getvalue())
+            self.assertTrue(report["github_token_present"])
+            self.assertEqual(report["github_auth_source"], "gh_cli")
+
+    def test_doctor_reports_env_auth_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            projects = home / ".config" / "gateforge-intake" / "projects"
+            projects.mkdir(parents=True)
+            (projects / "demo.json").write_text(
+                json.dumps(make_config()), encoding="utf-8"
+            )
+            env = {
+                "HOME": str(home),
+                "GATEFORGE_INTAKE_STATE_DIR": str(home / "state"),
+                "GH_TOKEN": "env-token",
+            }
+            import io
+            from contextlib import redirect_stdout
+
+            buffer = io.StringIO()
+            with mock.patch.dict(os.environ, env, clear=True):
+                with mock.patch(
+                    "gateforge_intake.cli._gh_auth_token", return_value="cli-token"
+                ):
+                    with redirect_stdout(buffer):
+                        code = cli_main(["doctor", "--project", "demo"])
+            self.assertEqual(code, 0)
+            report = json.loads(buffer.getvalue())
+            self.assertTrue(report["github_token_present"])
+            self.assertEqual(report["github_auth_source"], "env")
 
 
 if __name__ == "__main__":
